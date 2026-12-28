@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Ombra
+Comment=Instant replay and screen recording
+Exec=ombra-ui
+Icon=io.github.zyrecx.Ombra
+Terminal=false
+Categories=AudioVideo;Recorder;
+Keywords=clip;replay;record;screen;game;
+StartupNotify=true
+Actions=clips;
+
+[Desktop Action clips]
+Name=Clips
+Exec=ombra-ui clips

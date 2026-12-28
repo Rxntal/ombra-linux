@@ -229,9 +229,14 @@ Ombra is two programs:
 
 **Not done yet** (ideas, open to suggestions and pull requests)
 
-Linux · several clip lengths and a bookmark key · per-game quality profiles ·
+Several clip lengths and a bookmark key · per-game quality profiles ·
 the desktop at a lower frame rate than games · export as H.264 for players without AV1 · smaller
 exports for Discord · crop · GIF
+
+## Linux
+
+An early Linux version, with its own engine and window around the same buffer and MP4 code, is in
+[src/linux](src/linux/README.md). It has no add-ons or in-game overlay yet.
 
 ## Contributing
 

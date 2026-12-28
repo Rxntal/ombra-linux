@@ -4,14 +4,18 @@
 cmake_minimum_required(VERSION 3.24)
 project(ombra VERSION 0.4.0 LANGUAGES CXX)
 
-if(NOT WIN32)
-    message(FATAL_ERROR "Ombra is Windows-only: WGC + NVENC + WASAPI.")
-endif()
-
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# Linux has its own engine around the shared buffer and MP4 code; everything below is the Windows build.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_subdirectory(src/linux)
+    return()
+elseif(NOT WIN32)
+    message(FATAL_ERROR "Ombra runs on Windows and Linux.")
+endif()
 
 # AddressSanitizer over everything, x264 included (`build.ps1 Asan` -> build\Asan). Run
 # ombra-tests from there with the MSVC bin dir on PATH (clang_rt.asan_dynamic-x86_64.dll).
