@@ -71,7 +71,9 @@ add_test(NAME ombra-tests COMMAND ombra-tests)
 install(TARGETS ombra RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 if(OMBRA_UI)
     install(TARGETS ombra-ui RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
-    install(FILES packaging/io.github.zyrecx.Ombra.desktop DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
+    # With the full path: a menu whose PATH lacks the install folder would leave the app out.
+    configure_file(packaging/io.github.zyrecx.Ombra.desktop.in io.github.zyrecx.Ombra.desktop @ONLY)
+    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/io.github.zyrecx.Ombra.desktop" DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
     install(FILES "${CMAKE_SOURCE_DIR}/docs/img/ombra-mark.svg" DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps"
             RENAME io.github.zyrecx.Ombra.svg)
 endif()

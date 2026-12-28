@@ -2,7 +2,7 @@
 Type=Application
 Name=Ombra
 Comment=Instant replay and screen recording
-Exec=ombra-ui
+Exec=@CMAKE_INSTALL_FULL_BINDIR@/ombra-ui
 Icon=io.github.zyrecx.Ombra
 Terminal=false
 Categories=AudioVideo;Recorder;
@@ -12,4 +12,4 @@ Actions=clips;
 
 [Desktop Action clips]
 Name=Clips
-Exec=ombra-ui clips
+Exec=@CMAKE_INSTALL_FULL_BINDIR@/ombra-ui clips
