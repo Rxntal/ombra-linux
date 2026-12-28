@@ -1,5 +1,6 @@
 #include "linux/encoder.h"
 
+#include "linux/platform.h"
 #include "ombra/log.h"
 
 extern "C" {
@@ -12,6 +13,9 @@ extern "C" {
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
+#include <mutex>
+#include <sstream>
 #include <thread>
 
 namespace ombra::lin {
@@ -66,6 +70,10 @@ struct Encoder::Impl {
             return false;
         };
         if (!c) return fail("not in this FFmpeg");
+        // One at a time: NVIDIA's libraries deadlock when one thread starts CUDA (which loads a library) while
+        // another loads its VA-API driver (which starts CUDA as it loads).
+        static std::mutex           opening;
+        std::lock_guard<std::mutex> lock(opening);
         const bool vaapi = name.find("vaapi") != std::string::npos;
         const bool nvenc = name.find("nvenc") != std::string::npos;
         codec        = want;
@@ -79,9 +87,15 @@ struct Encoder::Impl {
         ctx->pix_fmt         = vaapi ? AV_PIX_FMT_VAAPI : AV_PIX_FMT_NV12;
         ctx->gop_size        = s.framerate * s.keyframe_sec;
         ctx->max_b_frames    = 0;
-        ctx->bit_rate        = int64_t{bitrate_kbps} * 1000;
-        ctx->rc_max_rate     = ctx->bit_rate * 3 / 2;
-        ctx->rc_buffer_size  = static_cast<int>(std::min<int64_t>(ctx->bit_rate * 2, INT32_MAX));
+        const bool constant_quality = s.rate_control == "cqp", constant_rate = s.rate_control == "cbr";
+        const int  peak_kbps = constant_rate ? bitrate_kbps : s.max_bitrate_kbps > bitrate_kbps ? s.max_bitrate_kbps : bitrate_kbps * 5 / 4;
+        // AV1 counts its quantizer to 255 where the others stop at 51.
+        const int  qp = std::clamp(want == VideoCodec::AV1 ? s.cq * 5 : s.cq, 1, 255);
+        if (!constant_quality) {
+            ctx->bit_rate       = int64_t{bitrate_kbps} * 1000;
+            ctx->rc_max_rate    = int64_t{peak_kbps} * 1000;
+            ctx->rc_buffer_size = static_cast<int>(std::min<int64_t>(ctx->bit_rate * 2, INT32_MAX));
+        }
         // What the MP4's colr box says (mux.cpp).
         ctx->color_range     = AVCOL_RANGE_MPEG;
         ctx->colorspace      = AVCOL_SPC_BT709;
@@ -91,18 +105,25 @@ struct Encoder::Impl {
 
         AVDictionary* options = nullptr;
         if (nvenc) {
-            av_dict_set(&options, "preset", "p4", 0);
+            av_dict_set(&options, "preset", s.preset == "auto" ? "p4" : s.preset.c_str(), 0);
             av_dict_set(&options, "tune", "hq", 0);
-            av_dict_set(&options, "rc", "vbr", 0);
+            av_dict_set(&options, "rc", constant_quality ? "constqp" : constant_rate ? "cbr" : "vbr", 0);
+            if (constant_quality) av_dict_set_int(&options, "qp", qp, 0);
             av_dict_set(&options, "delay", "0", 0);
             av_dict_set(&options, "zerolatency", "1", 0);
             av_dict_set(&options, "forced-idr", "1", 0);
             av_dict_set(&options, "spatial-aq", "1", 0);
         } else if (vaapi) {
             av_dict_set(&options, "async_depth", "1", 0);
+            av_dict_set(&options, "rc_mode", constant_quality ? "CQP" : constant_rate ? "CBR" : "VBR", 0);
+            if (constant_quality) ctx->global_quality = qp;
         } else {
-            av_dict_set(&options, "preset", "veryfast", 0);
+            // p1..p7 as x264 names its own steps.
+            static const char* const kSteps[] = {"ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow"};
+            const int step = s.preset.size() == 2 && s.preset[0] == 'p' ? std::clamp(s.preset[1] - '1', 0, 6) : 2;
+            av_dict_set(&options, "preset", kSteps[step], 0);
             av_dict_set(&options, "tune", "zerolatency", 0);
+            if (constant_quality) av_dict_set_int(&options, "qp", qp, 0);
             // Whole-frame threads would add delay, and slices are fine for a mux that keeps NALs apart.
             ctx->thread_count = std::clamp(static_cast<int>(std::thread::hardware_concurrency()) / 2, 1, 8);
         }
@@ -236,6 +257,67 @@ bool Encoder::Encode(const Frame& frame, uint64_t tick, const Sink& sink) {
     }
     Log::Error("encoder: %s failed: %s", m.ctx->codec->name, AvError(e).c_str());
     return false;
+}
+
+namespace {
+
+std::string PciName(const std::string& vendor, const std::string& device) {
+    for (const char* file : {"/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids"}) {
+        std::istringstream in(ReadTextFile(file));
+        bool               mine = false;
+        for (std::string line; std::getline(in, line);) {
+            if (line.empty() || line[0] == '#') continue;
+            if (line[0] != '\t') mine = line.compare(0, 4, vendor) == 0;
+            else if (mine && line.size() > 7 && line[1] != '\t' && line.compare(1, 4, device) == 0) {
+                // "Navi 31 [Radeon RX 7900 XT]": the bracket is the name on the box.
+                const size_t a = line.find('['), b = line.rfind(']');
+                return a != std::string::npos && b > a ? line.substr(a + 1, b - a - 1) : line.substr(7);
+            }
+        }
+    }
+    return {};
+}
+
+std::string FirstLine(const std::string& path) {
+    const std::string text = ReadTextFile(path);
+    return text.substr(0, text.find('\n'));
+}
+
+}  // namespace
+
+std::vector<Gpu> ListGpus() {
+    av_log_set_level(AV_LOG_FATAL);
+    std::vector<Gpu> out;
+    std::error_code  ec;
+    for (const auto& card : std::filesystem::directory_iterator("/sys/class/drm", ec)) {
+        const std::string name = card.path().filename().string();
+        if (name.rfind("card", 0) != 0 || name.find('-') != std::string::npos) continue;
+        const std::string device = card.path().string() + "/device/";
+        std::string       vendor = FirstLine(device + "vendor"), id = FirstLine(device + "device");
+        if (vendor.size() < 6 || id.size() < 6) continue;
+        vendor = vendor.substr(2);
+        Gpu g;
+        g.vendor  = vendor == "10de" ? "nvidia" : vendor == "1002" ? "amd" : vendor == "8086" ? "intel" : "";
+        if (g.vendor.empty()) continue;
+        g.backend = g.vendor == "nvidia" ? "nvenc" : "vaapi";
+        g.name    = PciName(vendor, id.substr(2));
+        if (g.name.empty()) g.name = g.vendor == "nvidia" ? "NVIDIA GPU" : g.vendor == "amd" ? "AMD GPU" : "Intel GPU";
+        for (const auto& output : std::filesystem::directory_iterator("/sys/class/drm", ec)) {
+            const std::string o = output.path().filename().string();
+            g.drives_display |= o.rfind(name + "-", 0) == 0 && FirstLine(output.path().string() + "/status") == "connected";
+        }
+        // What it encodes is learned by opening each encoder once.
+        Settings s;
+        const auto opens = [&](VideoCodec codec) {
+            Encoder e;
+            return e.impl_->Try(std::string(VideoCodecName(codec)) + "_" + g.backend, codec, s, 1280, 720, nullptr);
+        };
+        if (!opens(VideoCodec::H264)) continue;
+        g.hevc = opens(VideoCodec::HEVC);
+        g.av1  = opens(VideoCodec::AV1);
+        out.push_back(std::move(g));
+    }
+    return out;
 }
 
 const std::vector<uint8_t>& Encoder::Header() const { return impl_->header; }

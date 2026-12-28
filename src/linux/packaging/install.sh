@@ -29,7 +29,7 @@ if [ -n "$missing" ]; then
     echo "These libraries are missing, or are another version than this build needs:" >&2
     echo "$missing" >&2
     echo "On Arch, CachyOS and the like, update the system, then:" >&2
-    echo "  sudo pacman -S --needed ffmpeg libpipewire wayland libadwaita" >&2
+    echo "  sudo pacman -S --needed ffmpeg libpipewire wayland gtk4 gtk4-layer-shell librsvg" >&2
     echo "On other systems, build it from source: src/linux/README.md in the repository." >&2
     exit 1
 fi

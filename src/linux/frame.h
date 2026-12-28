@@ -52,6 +52,7 @@ private:
 struct Monitor {
     std::string name;         // the connector: "DP-1"
     std::string description;  // the maker's name for it
+    std::string model;        // "VG248", when the compositor says
     int         x = 0, y = 0;
     int         width = 0, height = 0;  // pixels
     double      hz = 0;
@@ -63,8 +64,15 @@ const Monitor* MainMonitor(const std::vector<Monitor>& monitors);
 // ext-image-copy-capture (Hyprland, Sway, niri, COSMIC and others): no dialog, a monitor by name.
 bool WaylandCaptureSupported();
 std::unique_ptr<FrameSource> MakeWaylandSource(const std::string& monitor, bool cursor);
+// One window's picture alone, by its app id and title.
+std::unique_ptr<FrameSource> MakeWaylandWindowSource(const std::string& app, const std::string& title, bool cursor);
 // The desktop's screen share portal over PipeWire (GNOME, KDE): the user picks the screen once, and the choice
 // is remembered.
 std::unique_ptr<FrameSource> MakePortalSource(bool cursor, int fps);
+
+// `frame` as a PNG, scaled down until neither side is over `max_side` (0: as it is).
+bool WritePng(const Frame& frame, const std::string& path, int max_side);
+// One picture of `source`, started for it. Null if none comes within a second.
+std::shared_ptr<const Frame> TakeOne(std::unique_ptr<FrameSource> source);
 
 }  // namespace ombra::lin

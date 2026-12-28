@@ -1,4 +1,7 @@
-#include "linux/ui/picture.h"
+// A clip's thumbnail: its first picture. What the Windows shell gives src/ombra-ui/clips_screen.cpp.
+#include "ombra_gfx.h"
+
+#include "ombra/util.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -9,7 +12,6 @@ extern "C" {
 #include <algorithm>
 #include <memory>
 
-namespace ombra::lin {
 namespace {
 
 struct Reader {
@@ -27,29 +29,25 @@ struct Reader {
     }
 };
 
-GdkTexture* ToTexture(const AVFrame* f, int width) {
+BITMAP* ToBitmap(const AVFrame* f, int max_w, int max_h) {
     if (f->width <= 0 || f->height <= 0) return nullptr;
-    const int height = std::max(1, width * f->height / f->width);
-    SwsContext* sws = sws_getContext(f->width, f->height, static_cast<AVPixelFormat>(f->format), width, height, AV_PIX_FMT_RGBA,
-                                     SWS_AREA, nullptr, nullptr, nullptr);
+    const double k = std::min({1.0, static_cast<double>(max_w) / f->width, static_cast<double>(max_h) / f->height});
+    const int    w = std::max(2, static_cast<int>(f->width * k)), h = std::max(2, static_cast<int>(f->height * k));
+    SwsContext* sws = sws_getContext(f->width, f->height, static_cast<AVPixelFormat>(f->format), w, h, AV_PIX_FMT_BGRA, SWS_AREA, nullptr, nullptr, nullptr);
     if (!sws) return nullptr;
     const int* bt709 = sws_getCoefficients(SWS_CS_ITU709);
     sws_setColorspaceDetails(sws, bt709, 0, bt709, 1, 0, 1 << 16, 1 << 16);
-    const size_t   stride = static_cast<size_t>(width) * 4, size = stride * static_cast<size_t>(height);
-    auto*          pixels = static_cast<uint8_t*>(g_malloc(size));
-    uint8_t* const out[4] = {pixels};
-    const int      strides[4] = {static_cast<int>(stride)};
+    auto* b = new BITMAP{w, h, std::vector<uint8_t>(static_cast<size_t>(w) * static_cast<size_t>(h) * 4)};
+    uint8_t* const out[4] = {b->bgra.data()};
+    const int      strides[4] = {w * 4};
     sws_scale(sws, f->data, f->linesize, 0, f->height, out, strides);
     sws_freeContext(sws);
-    GBytes*     bytes = g_bytes_new_take(pixels, size);
-    GdkTexture* t = gdk_memory_texture_new(width, height, GDK_MEMORY_R8G8B8A8, bytes, stride);
-    g_bytes_unref(bytes);
-    return t;
+    return b;
 }
 
 }  // namespace
 
-GdkTexture* ReadPicture(const std::string& path, double at_s, int width, bool exact) {
+static BITMAP* ReadPicture(const std::string& path, double at_s, SIZE size, bool exact) {
     Reader r;
     if (avformat_open_input(&r.file, path.c_str(), nullptr, nullptr) < 0 || avformat_find_stream_info(r.file, nullptr) < 0) return nullptr;
     const AVCodec* decoder = nullptr;
@@ -86,7 +84,10 @@ GdkTexture* ReadPicture(const std::string& path, double at_s, int width, bool ex
         }
         if (draining) done = true;
     }
-    return have ? ToTexture(r.best, width) : nullptr;
+    return have ? ToBitmap(r.best, size.cx, size.cy) : nullptr;
 }
 
-}  // namespace ombra::lin
+HRESULT IShellItemImageFactory::GetImage(SIZE size, int, HBITMAP* out) {
+    *out = ReadPicture(ombra::NarrowUtf8(path), 0, size, false);
+    return *out ? S_OK : E_FAIL;
+}

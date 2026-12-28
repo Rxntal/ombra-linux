@@ -216,9 +216,17 @@ const Paths& GetPaths() {
 }
 
 std::string ExpandHome(const std::string& path) {
+    // The shared settings' default, %USERPROFILE%\\Videos\\Ombra, is the videos folder here.
+    if (path.rfind("%USERPROFILE%", 0) == 0) return path.find("Videos") == 14 ? GetPaths().videos_dir : Home() + "/" + path.substr(std::min<size_t>(14, path.size()));
     if (path == "~" || path.rfind("~/", 0) == 0) return Home() + path.substr(1);
     if (path.rfind("$HOME", 0) == 0) return Home() + path.substr(5);
     return path;
+}
+
+std::string SiblingProgram(const char* name) {
+    std::error_code   ec;
+    const std::string path = (fs::read_symlink("/proc/self/exe", ec).parent_path() / name).string();
+    return !ec && ::access(path.c_str(), X_OK) == 0 ? path : std::string();
 }
 
 std::string ReadTextFile(const std::string& path) {

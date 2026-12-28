@@ -11,7 +11,9 @@ namespace ombra::lin {
 
 class Server {
 public:
-    using Handler = std::function<JsonValue(const std::string& type, const JsonValue& req, const std::string& app)>;
+    // `app` is kOverlay for Ombra's own window, which speaks the internal surface of protocol.h.
+    static constexpr const char* kOverlay = "Ombra";
+    using Handler = std::function<JsonValue(const std::string& type, const JsonValue& req, const std::string& app, bool overlay)>;
     // Null when the socket can't be made; `taken` says another engine has it.
     static std::unique_ptr<Server> Listen(const std::string& path, bool& taken);
     virtual ~Server() = default;  // lets another engine take the socket's place

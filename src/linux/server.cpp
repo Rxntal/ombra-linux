@@ -2,6 +2,7 @@
 
 #include "linux/platform.h"
 #include "ombra/log.h"
+#include "ombra/protocol.h"
 #include "ombra/util.h"
 
 #include <algorithm>
@@ -25,10 +26,10 @@ namespace ombra::lin {
 namespace {
 
 constexpr int         kApiVersion     = 1;
-constexpr size_t      kMaxLine        = 64 * 1024;
+constexpr size_t      kMaxLine        = 1024 * 1024;
 constexpr size_t      kMaxConnections = 32;
 constexpr const char* kEvents[] = {"replay", "buffering", "game_start", "game_end", "clip_saved",
-                                   "recording_started", "recording_stopped", "recording_recovered", "exiting"};
+                                   "recording_started", "recording_stopped", "recording_recovered", "encoder", "exiting"};
 
 bool Address(const std::string& path, sockaddr_un& a) {
     a = {};
@@ -174,6 +175,7 @@ private:
     void Talk(Connection& c) {
         Log::SetThreadName("client");
         std::string buffer, app;
+        bool        overlay = false;
         const auto  answer = [&](JsonValue v, const std::string& type, const JsonValue* id) {
             JsonValue out = JsonValue::MakeObject();
             out.Set("type", JsonValue::MakeStr(type));
@@ -196,6 +198,18 @@ private:
             if (app.empty()) {
                 const JsonValue* api  = req.Find("api");
                 const JsonValue* name = req.Find("app");
+                if (const JsonValue* v = req.Find("v"); type == "hello" && v && !api) {
+                    if (v->num != kProtocolVersion) {
+                        answer(Refusal("version_mismatch", "ombra-ui and ombra are of different versions: restart Ombra"), type, id);
+                        return;
+                    }
+                    app     = kOverlay;
+                    overlay = true;
+                    JsonValue ok = JsonValue::MakeObject();
+                    ok.Set("ok", JsonValue::MakeBool(true));
+                    if (!answer(std::move(ok), type, id)) return;
+                    continue;
+                }
                 if (type != "hello" || !name || name->type != JsonValue::Type::String || name->str.empty() || name->str.size() > 64) {
                     answer(Refusal("bad_request", "say hello first, with \"app\" a name of 1-64 bytes"), type, id);
                     return;
@@ -217,10 +231,10 @@ private:
             }
             JsonValue v;
             if (type == "subscribe") v = Subscribe(c, req);
-            else if (type == "exit") (v = JsonValue::MakeObject()).Set("ok", JsonValue::MakeBool(true));
-            else v = handler_(type, req, app);
+            else if (type == "exit" || type == "shutdown") (v = JsonValue::MakeObject()).Set("ok", JsonValue::MakeBool(true));
+            else v = handler_(type, req, app, overlay);
             const bool sent = answer(std::move(v), type, id);
-            if (type == "exit") on_exit_();
+            if (type == "exit" || type == "shutdown") on_exit_();
             if (!sent) return;
         }
     }
@@ -268,7 +282,16 @@ std::unique_ptr<Server> Server::Listen(const std::string& path, bool& taken) {
         Log::Error("can't create \u00AB%s.lock\u00BB: %s", path.c_str(), std::strerror(errno));
         return nullptr;
     }
-    if (::flock(lock, LOCK_EX | LOCK_NB) != 0) {
+    // One that is closing gives it up within moments.
+    bool ours = false;
+    for (int i = 0; !(ours = ::flock(lock, LOCK_EX | LOCK_NB) == 0) && i < 50; ++i) {
+        const int  one = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        const bool open = ::connect(one, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0;
+        ::close(one);
+        if (open && i > 5) break;
+        ::usleep(100 * 1000);
+    }
+    if (!ours) {
         taken = true;
         ::close(lock);
         return nullptr;

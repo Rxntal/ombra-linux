@@ -23,6 +23,12 @@ public:
     Pipeline(std::string monitor, Settings settings, MakeSource make);
     ~Pipeline();
 
+    void Restart() { restart_ = true; }  // take the picture anew: `make` has another source now
+    std::shared_ptr<const Frame> Newest() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return newest_;
+    }
+
     struct Status {
         bool        running = false;  // frames are being encoded
         std::string problem;          // why not
@@ -56,7 +62,8 @@ private:
     mutable std::mutex      mutex_;
     std::condition_variable wake_;
     Status                  status_;
-    std::atomic<bool>       stop_{false};
+    std::shared_ptr<const Frame> newest_;
+    std::atomic<bool>       stop_{false}, restart_{false};
     std::thread             thread_;
 };
 

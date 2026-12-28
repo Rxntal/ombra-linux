@@ -21,6 +21,8 @@ const Paths& GetPaths();
 constexpr int64_t kSecond = 1'000'000'000;  // the engine's clock (QpcNow) is CLOCK_MONOTONIC in ns
 constexpr int64_t Seconds(double s) { return static_cast<int64_t>(s * 1e9); }
 
+// The program `name` installed beside this one; empty if it isn't.
+std::string SiblingProgram(const char* name);
 std::string ExpandHome(const std::string& path);  // a leading ~ or $HOME
 // The whole file, empty if it can't be read; and a write that replaces it in one step.
 std::string ReadTextFile(const std::string& path);

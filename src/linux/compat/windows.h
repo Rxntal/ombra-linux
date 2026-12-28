@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <strings.h>
 #include <wchar.h>
 
@@ -42,7 +43,7 @@ union ULARGE_INTEGER {
 };
 struct OVERLAPPED { DWORD Offset, OffsetHigh; HANDLE hEvent; };
 struct SYSTEMTIME { WORD wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds; };
-struct WIN32_FILE_ATTRIBUTE_DATA { DWORD dwFileAttributes, nFileSizeHigh, nFileSizeLow; };
+
 enum GET_FILEEX_INFO_LEVELS { GetFileExInfoStandard };
 
 constexpr DWORD GENERIC_READ = 0x80000000u, GENERIC_WRITE = 0x40000000u;
@@ -83,6 +84,9 @@ void* MapViewOfFile(HANDLE mapping, DWORD access, DWORD offset_high, DWORD offse
 BOOL  UnmapViewOfFile(const void* view);
 
 inline int _wcsicmp(const wchar_t* a, const wchar_t* b) { return ::wcscasecmp(a, b); }
+
+#include "winuser.h"
+struct WIN32_FILE_ATTRIBUTE_DATA { DWORD dwFileAttributes; FILETIME ftCreationTime, ftLastAccessTime, ftLastWriteTime; DWORD nFileSizeHigh, nFileSizeLow; };
 
 // Structured exceptions: libstdc++ already defines __try as try. A page of the file-backed buffer
 // whose disk went away raises SIGBUS here, which nothing catches.

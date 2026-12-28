@@ -49,6 +49,7 @@ void Pipeline::Run() {
 
 bool Pipeline::RunGeneration() {
     std::string                  error;
+    restart_ = false;
     std::unique_ptr<FrameSource> source = make_(&error);
     if (!source) {
         SetProblem(error);
@@ -121,7 +122,8 @@ bool Pipeline::RunGeneration() {
         frame = source->Latest();
         source->Request();
         if (source->Dead()) ended = "the screen's capture stopped";
-        else if (frame->width != width || frame->height != height) ended = "the screen changed size";
+        else if (frame->width != width || frame->height != height) ended = "the picture changed size";
+        else if (restart_) ended = "another window is recorded now";
         if (!ended.empty()) break;
         const bool repeated = frame->seq == last_seq;
         last_seq = frame->seq;
@@ -138,6 +140,7 @@ bool Pipeline::RunGeneration() {
         while (when(next + 1) <= done) ++next;  // behind: the last picture stays up through the gap
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            newest_ = frame;
             ++status_.frames;
             status_.repeated += repeated;
             status_.dropped += next - tick - 1;
@@ -146,6 +149,10 @@ bool Pipeline::RunGeneration() {
         }
         tick = next;
         tick_base_ = base + tick;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        newest_.reset();
     }
     if (!stop_) SetProblem(ended);
     return tick > static_cast<uint64_t>(fps);

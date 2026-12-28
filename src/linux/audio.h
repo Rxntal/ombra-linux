@@ -1,5 +1,5 @@
-// Sound: what the PC plays and the microphone, each its own track, taken from PipeWire and kept as AAC in a ring
-// beside the video's.
+// Sound, taken from PipeWire: everything the PC plays, single programs and microphones (audio.sources), mixed
+// into tracks and kept as AAC in rings beside the video's.
 #pragma once
 
 #include "linux/settings.h"
@@ -24,16 +24,39 @@ public:
     virtual MuxAudioTrack Format() const = 0;     // name, rate, header; no frames
 };
 
+// Whose sound "game only" is: the process of the game's window and the window's class. Empty: no game.
+struct GameProcess {
+    int         pid = 0;
+    std::string app;
+    bool operator==(const GameProcess&) const = default;
+};
+
 class AudioCapture {
 public:
-    // Opens a track per source the settings turn on. A source that can't be opened is left out and logged.
+    // Opens a track per group of sources that are on. A source that can't be opened is left out and logged.
     static std::unique_ptr<AudioCapture> Start(const Settings& settings);
     virtual ~AudioCapture() = default;
     virtual const std::vector<std::unique_ptr<AudioTrack>>& Tracks() const = 0;
+    virtual void SetGame(const GameProcess& game) = 0;
+    virtual void SetGain(const std::string& source, double gain_db) = 0;
+    // Each source's id and state, as audio_status words them: live, quiet, waiting, no_game or off.
+    virtual std::vector<std::pair<std::string, std::string>> States() const = 0;
 };
 
+struct AudioDevice {
+    std::string id, name;  // the node's name, and what the user calls it
+    bool        input = false, is_default = false;
+};
+std::vector<AudioDevice> ListAudioDevices();
+struct AudioApp {
+    int         pid = 0;
+    std::string name, title;  // the program ("firefox", "Game.exe") and how it calls itself
+};
+std::vector<AudioApp> ListAudioApps();  // the programs with a sound open
+
 // The frames that cover [from, until) of `pin`, into `track`: one more than needed ahead, which AAC wants
-// decoded first, and skip_samples so that the file's sound starts exactly at `from`. False when there are none.
+// decoded first, and skip_samples so that the file's sound starts exactly at `from`. Silence where they start later.
+// False when there are none.
 bool TakeAudio(RingPin& pin, int64_t from, int64_t until, MuxAudioTrack& track);
 // How far before `from` a pin must reach for that.
 constexpr int64_t kAudioLead = int64_t{3} * kFrameSamples * 1'000'000'000 / kSampleRate;

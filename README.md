@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://github.com/Zyrecx/ombra/releases/latest/download/Ombra-Setup.exe"><img src="docs/img/download-windows.svg" alt="Download for Windows" height="44"></a>
-  <a href="https://github.com/Rxntal/ombra-linux/releases/download/linux-v0.4.0/Ombra-Linux-x86_64.tar.gz"><img src="docs/img/download-linux.svg" alt="Download for Linux" height="44"></a>
+  <a href="https://github.com/Rxntal/ombra-linux/releases/download/linux-v0.4.0-2/Ombra-Linux-x86_64.tar.gz"><img src="docs/img/download-linux.svg" alt="Download for Linux" height="44"></a>
 </p>
 <p align="center">
   <a href="https://zyrecx.github.io/ombra/">Website</a> &nbsp;·&nbsp; <a href="https://github.com/Zyrecx/ombra/releases/latest">Release notes</a> &nbsp;·&nbsp; <a href="#install">Other downloads</a>
@@ -52,6 +52,8 @@ pick which.
   app. [Command line](#command-line).
 
 ## Preview
+
+These pictures, and those further down, are the Windows version. The Linux ones are [below](#linux).
 
 <a href="#preview"><img src="docs/img/readme/setup.jpg" alt="First-run setup: GPU, resolution, codec, replay length and audio recommended for this PC"></a>
 
@@ -236,14 +238,26 @@ exports for Discord · crop · GIF
 
 ## Linux
 
-An early Linux version, with its own engine and window around the same buffer and MP4 code, is in
-[src/linux](src/linux/README.md). It has no add-ons or in-game overlay yet.
+The Linux version has the same overlay, setup, themes, notifications and settings, drawn by the same
+code, over an engine of its own in [src/linux](src/linux/README.md). It is still early:
+[add-ons](#add-ons) don't run on it yet, and [a few other things](src/linux/README.md#not-there-yet)
+are missing.
 
-[Download it](https://github.com/Rxntal/ombra-linux/releases/download/linux-v0.4.0/Ombra-Linux-x86_64.tar.gz) for Arch, CachyOS and other Arch-based
+<a href="#linux"><img src="docs/img/readme/linux-home.jpg" alt="Ombra on Linux: Home, with Instant Replay, Record and Clips"></a>
+
+<a href="#linux"><img src="docs/img/readme/linux-setup.jpg" alt="Ombra on Linux: first-run setup"></a>
+
+<a href="#linux"><img src="docs/img/readme/linux-audio.jpg" alt="Ombra on Linux: audio settings, with a track per source"></a>
+
+<a href="#linux"><img src="docs/img/readme/linux-themes.jpg" alt="Ombra on Linux: the theme page"></a>
+
+The Linux version's own windows, showing sample data.
+
+[Download it](https://github.com/Rxntal/ombra-linux/releases/download/linux-v0.4.0-2/Ombra-Linux-x86_64.tar.gz) for Arch, CachyOS and other Arch-based
 systems, then:
 
 ```sh
-sudo pacman -S --needed ffmpeg libpipewire wayland libadwaita
+sudo pacman -S --needed ffmpeg libpipewire wayland gtk4 gtk4-layer-shell librsvg
 tar -xzf Ombra-Linux-x86_64.tar.gz
 ./Ombra-Linux-x86_64/install.sh
 ```

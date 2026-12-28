@@ -1,7 +1,9 @@
 #include "linux/engine.h"
 
 #include "linux/desktop.h"
+#include "linux/engine_session.h"
 #include "linux/platform.h"
+#include "linux/toast.h"
 #include "ombra/log.h"
 #include "ombra/mux.h"
 #include "ombra/util.h"
@@ -9,6 +11,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <fcntl.h>
 #include <filesystem>
@@ -84,69 +88,29 @@ std::string CleanFileName(const std::string& name) {
     return out.substr(first);
 }
 
-struct Engine::Session {
-    Settings                               settings;
-    std::unique_ptr<AudioCapture>          audio;
-    std::vector<std::unique_ptr<Pipeline>> pipelines;
-
-    explicit Session(const Settings& s) : settings(s) {
-        audio = AudioCapture::Start(s);  // first, so its sound reaches back to the first picture
-        const bool wayland = s.capture_backend == "wayland" || (s.capture_backend == "auto" && WaylandCaptureSupported());
-        if (!wayland) {
-            pipelines.push_back(std::make_unique<Pipeline>("screen", s, [s](std::string* error) {
-                auto source = MakePortalSource(s.cursor, s.framerate);
-                return source->Start(error) ? std::move(source) : nullptr;
-            }));
-            return;
-        }
-        std::vector<std::string> names = s.monitors;
-        if (names.empty()) names.push_back("");
-        for (const std::string& name : names) {
-            // An empty name is looked up at each start: the main monitor may come and go.
-            pipelines.push_back(std::make_unique<Pipeline>(name.empty() ? "main" : name, s, [s, name](std::string* error) {
-                std::string monitor = name;
-                if (monitor.empty()) {
-                    const std::vector<lin::Monitor> all = ListMonitors();
-                    if (const lin::Monitor* m = MainMonitor(all)) monitor = m->name;
-                }
-                std::unique_ptr<FrameSource> source = MakeWaylandSource(monitor, s.cursor);
-                return source->Start(error) ? std::move(source) : nullptr;
-            }));
-        }
-    }
-    bool Running() const {
-        return std::any_of(pipelines.begin(), pipelines.end(), [](const auto& p) { return p->GetStatus().running; });
-    }
-};
-
-struct Engine::FileResult {
-    std::string              monitor;
-    std::string              reason = "nothing_new";  // saved | nothing_new | failed
-    std::string              end = "stopped";         // a recording's: stopped | disk_low | write_failed | no_footage
-    std::vector<std::string> paths;
-    double                   seconds = 0;
-};
-
-struct Engine::Recording {
-    uint64_t                 id = 0;
-    std::shared_ptr<Session> session;
-    std::string              app, title, game;
-    int64_t                  from = 0;       // the first footage wanted
-    time_t                   started = 0;
-    std::atomic<int64_t>     until{INT64_MAX};  // set by the stop
-    std::atomic<int>         open_files{0};
-    std::vector<FileResult>  results;
-    std::vector<std::thread> threads;
-    std::atomic<int>         running{0};
-    std::mutex               stop_mutex;     // two stops at once: the second waits for the first
-    bool                     finished = false;
-};
-
-Engine::Engine(Settings settings, EventSink events)
-    : events_(std::move(events)), settings_(std::move(settings)), markers_(Seconds(kMarkerTrailSeconds)) {
+Engine::Engine(SettingsFile file, EventSink events)
+    : events_(std::move(events)), file_(std::move(file)), settings_(Derive(file_)), markers_(Seconds(kMarkerTrailSeconds)) {
     recover_thread_ = std::thread([this] { Recover(); });
+    gpu_thread_ = std::thread([this] {
+        Log::SetThreadName("gpus");
+        std::vector<Gpu> gpus = ListGpus();
+        const std::vector<lin::Monitor> all = ListMonitors();
+        const lin::Monitor*             m = MainMonitor(all);
+        std::lock_guard<std::mutex>     lock(mutex_);
+        gpus_ = std::move(gpus);
+        gpus_ready_ = true;
+        gpus_known_.notify_all();
+        // The bitrate the preset stands for here, which the settings show.
+        if (const int kbps = m ? PresetBitrateFor(file_.config, m->width, m->height, static_cast<int>(std::lround(m->hz)), GpuCaps()) : 0)
+            file_.config.encode_bitrate_kbps = kbps;
+    });
+    games_.SetDecisions(ParseGamesList(file_.raw["games.list"]));
+    games_.Rescan();
+    LookAtWindows();
     UpdateSession();
-    game_thread_ = std::thread([this] { WatchGame(); });
+    // A test engine leaves the desktop's keys alone.
+    if (!std::getenv("OMBRA_HOME")) hotkeys_.Apply(file_.config);
+    game_thread_ = std::thread([this] { WatchWindows(); });
 }
 
 Engine::~Engine() {
@@ -154,6 +118,7 @@ Engine::~Engine() {
     wake_.notify_all();
     game_thread_.join();
     recover_thread_.join();
+    gpu_thread_.join();
     RecordStop(JsonValue::MakeObject());
     {
         std::unique_lock<std::mutex> lock(jobs_mutex_);
@@ -163,12 +128,13 @@ Engine::~Engine() {
     session_.reset();
 }
 
-void Engine::Toast(const std::string& title, const std::string& body, bool problem) {
+void Engine::Toast(const std::string& event, double seconds, const std::string& game, int files) {
+    Config config;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!settings_.notifications) return;
+        config = file_.config;
     }
-    Notify(title, body, problem);
+    ShowToast(config, event, seconds, game, files);
 }
 
 int64_t Engine::OldestKept() const {
@@ -179,62 +145,138 @@ int64_t Engine::OldestKept() const {
 // A running recording keeps the session it has: settings changed meanwhile apply once it ends.
 void Engine::UpdateSession() {
     std::lock_guard<std::mutex> one(session_mutex_);
-    std::shared_ptr<Session>    old;
+    std::shared_ptr<Session>    old, sound;
     Settings                    wanted;
+    Window                      window;
+    bool                        want = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        window = target_;
+        if (session_ && (recording_ || settings_.target != "monitor") && (window.id || settings_.target == "game")) session_->Show(window);
         if (recording_) return;
-        const bool want = settings_.replay;
+        want = settings_.replay && (settings_.target == "window" ? target_.id != 0 : settings_.mode == "desktop" || game_open_);
         if (session_ && want) {
-            // What only names files or shows notifications doesn't touch the capture.
+            // What only names files doesn't touch the capture, and sound is set up apart from the picture.
             Settings same = session_->settings;
             same.output_root      = settings_.output_root;
+            same.filename         = settings_.filename;
             same.per_game_folders = settings_.per_game_folders;
-            same.notifications    = settings_.notifications;
             same.replay           = settings_.replay;
-            if (same == settings_) return;
+            same.mode             = settings_.mode;
+            const auto shape = [](std::vector<AudioSource> list) {
+                for (AudioSource& a : list) a.gain_db = 0;
+                return list;
+            };
+            const bool new_sound = shape(same.audio) != shape(settings_.audio) || same.full_mix != settings_.full_mix || same.audio_kbps != settings_.audio_kbps;
+            if (!new_sound && same.audio != settings_.audio)
+                for (const AudioSource& a : settings_.audio) session_->Audio()->SetGain(a.id, a.gain_db);
+            same.audio      = settings_.audio;
+            same.full_mix   = settings_.full_mix;
+            same.audio_kbps = settings_.audio_kbps;
+            if (same == settings_) {
+                session_->settings = settings_;
+                if (!new_sound) return;
+                sound = session_;
+            }
         }
         if (!session_ && !want) return;
-        old = std::move(session_);
-        session_.reset();
-        if (!want) wanted.replay = false;
-        else wanted = settings_;
+        wanted = settings_;
+        if (!sound) {
+            old = std::move(session_);
+            session_.reset();
+        }
+    }
+    if (sound) {
+        sound->SetAudio(AudioCapture::Start(wanted));  // the footage held keeps the picture; its older sound goes
+        return;
     }
     const bool had = old != nullptr;
     old.reset();  // outside the lock: joins its threads (a clip being written keeps it a little longer)
-    if (wanted.replay) {
-        auto fresh = std::make_shared<Session>(wanted);
+    if (want) {
+        auto fresh = std::make_shared<Session>(wanted, window);
         std::lock_guard<std::mutex> lock(mutex_);
         session_ = std::move(fresh);
     }
-    if (had != wanted.replay) {
+    if (had != want) {
         JsonValue f = JsonValue::MakeObject();
-        f.Set("buffering", Bool(wanted.replay));
+        f.Set("buffering", Bool(want));
         events_("buffering", std::move(f));
     }
 }
 
-void Engine::WatchGame() {
-    Log::SetThreadName("game");
-    GameMarkers game_markers(markers_, QpcFrequency());
-    while (!stop_) {
-        const std::string now = GameInFront();
-        std::string       before;
-        {
-            std::unique_lock<std::mutex> lock(mutex_);
-            before = game_;
-            game_  = now;
-        }
-        if (now != before) {
-            game_markers.Update(now, QpcNow(), OldestKept());
-            for (const bool start : {false, true}) {
-                const std::string& name = start ? now : before;
-                if (name.empty()) continue;
-                JsonValue f = JsonValue::MakeObject();
-                f.Set("game", Str(name));
-                events_(start ? "game_start" : "game_end", std::move(f));
+// Which game is in front or still open, and which window the settings want recorded.
+void Engine::LookAtWindows() {
+    const std::vector<Window> windows = ListWindows();
+    std::string               front, open, target_app;
+    Window                    game, wanted, before;
+    std::string               mode;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        before     = target_;
+        mode       = settings_.target;
+        target_app = settings_.target_window;
+    }
+    const auto lower = [](std::string s) {
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return s;
+    };
+    for (const Window& w : windows) {
+        GameVerdict       verdict = GameVerdict::Unknown;
+        const std::string name = games_.NameOf(w, &verdict);
+        if (!name.empty()) {
+            if (w.focused) front = name;
+            // In front first, then the one recorded so far.
+            if (game.id == 0 || w.focused || (w.id == before.id && !game.focused)) {
+                game = w;
+                open = name;
             }
         }
+        if (mode == "window" && !target_app.empty()) {
+            const std::string want = lower(target_app);
+            const bool exact = lower(w.Program()) == want || lower(w.app) == want;
+            if (exact || lower(w.app).find(want) != std::string::npos || lower(w.title).find(want) != std::string::npos)
+                if (wanted.id == 0 || w.id == before.id) wanted = w;
+        }
+    }
+    if (mode == "game") wanted = game;
+    std::string              was;
+    std::shared_ptr<Session> session;
+    bool                     changed = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        was      = game_;
+        game_    = open;
+        changed  = game_open_ != !open.empty() || target_.id != wanted.id;
+        game_open_ = !open.empty();
+        target_  = mode == "monitor" ? Window{} : wanted;
+        session  = session_;
+    }
+    if (session) session->Audio()->SetGame({game.pid, game.app});
+    if (changed && game_thread_.joinable()) UpdateSession();
+    if (was == open) return;
+    for (const bool start : {false, true}) {
+        const std::string& name = start ? open : was;
+        if (name.empty()) continue;
+        JsonValue f = JsonValue::MakeObject();
+        f.Set("game", Str(name));
+        events_(start ? "game_start" : "game_end", std::move(f));
+    }
+}
+
+void Engine::WatchWindows() {
+    Log::SetThreadName("game");
+    GameMarkers game_markers(markers_, QpcFrequency());
+    std::string before;
+    for (int round = 1; !stop_; ++round) {
+        LookAtWindows();
+        std::string now;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            now = game_;
+        }
+        if (now != before) game_markers.Update(now, QpcNow(), OldestKept());
+        before = now;
+        if (round % 5 == 0) hotkeys_.Check();
         std::unique_lock<std::mutex> lock(mutex_);
         wake_.wait_for(lock, std::chrono::seconds(2), [this] { return stop_.load(); });
     }
@@ -249,27 +291,7 @@ JsonValue Engine::Handle(const std::string& type, const JsonValue& req, const st
     if (type == "replay") return Replay(req);
     if (type == "record_start") return RecordStart(req, app);
     if (type == "record_stop") return RecordStop(req);
-    if (type == "get_config") {
-        std::lock_guard<std::mutex> lock(mutex_);
-        JsonValue v = Ok();
-        v.Set("config", WriteSettings(settings_, JsonValue::MakeObject()));
-        return v;
-    }
-    if (type == "set_config") return SetConfig(req);
-    if (type == "list_monitors") {
-        JsonValue v = Ok(), list = JsonValue::MakeArray();
-        for (const Monitor& m : ListMonitors()) {
-            JsonValue o = JsonValue::MakeObject();
-            o.Set("name", Str(m.name));
-            o.Set("description", Str(m.description));
-            o.Set("width", Num(m.width));
-            o.Set("height", Num(m.height));
-            o.Set("hz", Num(std::round(m.hz)));
-            list.arr.push_back(std::move(o));
-        }
-        v.Set("monitors", std::move(list));
-        return v;
-    }
+    if (type == "screenshot") return Screenshot();
     return Error("unknown_type", "unknown request \"" + type + "\"");
 }
 
@@ -316,7 +338,7 @@ JsonValue Engine::Status() {
     v.Set("screens", std::move(screens));
     JsonValue audio = JsonValue::MakeArray();
     if (session_)
-        for (const auto& t : session_->audio->Tracks()) audio.arr.push_back(Str(t->Format().name));
+        for (const auto audio_now = session_->Audio(); const auto& t : audio_now->Tracks()) audio.arr.push_back(Str(t->Format().name));
     v.Set("audio_tracks", std::move(audio));
     return v;
 }
@@ -329,46 +351,19 @@ JsonValue Engine::Replay(const JsonValue& req) {
         std::lock_guard<std::mutex> lock(mutex_);
         changed = settings_.replay != on->b;
         settings_.replay = on->b;
-        if (changed) SaveSettings(settings_);
+        file_.replay = on->b;
+        if (changed) SaveReplay(on->b);
     }
     if (changed) {
         UpdateSession();
         JsonValue f = JsonValue::MakeObject();
         f.Set("replay", Bool(on->b));
         events_("replay", std::move(f));
-        Toast(on->b ? "Instant Replay on" : "Instant Replay off", "");
+        Toast(on->b ? "buffer_on" : "buffer_off");
     }
     JsonValue v = Ok();
     v.Set("replay", Bool(on->b));
     v.Set("changed", Bool(changed));
-    return v;
-}
-
-JsonValue Engine::SetConfig(const JsonValue& req) {
-    const JsonValue* config = req.Find("config");
-    if (!config || config->type != JsonValue::Type::Object) return Error("bad_request", "set_config needs \"config\"");
-    std::vector<std::string> problems;
-    bool                     recording = false;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        // Section by section over what is set now, so a caller may send one key.
-        JsonValue merged = WriteSettings(settings_, JsonValue::MakeObject());
-        for (const auto& [section, values] : config->obj) {
-            if (values.type != JsonValue::Type::Object) return Error("bad_request", section + " must be an object");
-            const JsonValue* old = merged.Find(section);
-            JsonValue next = old ? *old : JsonValue::MakeObject();
-            for (const auto& [key, value] : values.obj) next.Set(key, value);
-            merged.Set(section, std::move(next));
-        }
-        const Settings s = ParseSettings(merged, &problems);
-        if (!problems.empty()) return Error("bad_request", problems.front());
-        if (!SaveSettings(s)) return Error("failed", "can't write the settings file");
-        settings_ = s;
-        recording = recording_ != nullptr;
-    }
-    UpdateSession();
-    JsonValue v = Ok();
-    v.Set("after_recording", Bool(recording));
     return v;
 }
 
@@ -389,30 +384,46 @@ JsonValue Engine::AddMarker(const JsonValue& req, const std::string& app) {
         if (!type) return Error("bad_request", "unknown marker kind \"" + kind + "\"");
         marker.type = *type;
     }
-    if (!session || !session->Running()) return Error("replay_off", "nothing is being recorded to mark");
+    const bool pressed = app == "Command line";  // the shortcut
+    if (!session || !session->Running()) {
+        if (pressed) Toast("bookmark_nothing");
+        return Error("replay_off", "nothing is being recorded to mark");
+    }
     marker.label     = *label;
     marker.owner     = app;
     marker.qpc       = QpcNow() + Seconds(at);
     const JsonValue* important = req.Find("important");
     marker.important = important && important->type == JsonValue::Type::Bool && important->b;
     if (markers_.Add(marker, kUserMarkerKey, OldestKept()) != MarkerTimeline::AddResult::kAdded)
+    {
+        if (pressed) Toast("bookmark_full");
         return Error("too_many_markers", "too many markers in the footage held");
+    }
+    if (pressed) Toast("bookmark_added");
     JsonValue v = Ok();
     v.Set("marker", Num(static_cast<double>(marker.id)));
     return v;
 }
 
-std::string Engine::NewPath(const Settings& s, const std::string& game, const std::string& monitor, const std::string& title, time_t at) {
+std::string Engine::NewPath(const Settings& s, const std::string& game, const std::string& monitor, const std::string& title, time_t at, const char* extension) {
     std::string name = CleanFileName(game);
     if (name.empty()) name = kDefaultGame;
     std::string dir = s.output_root;
     if (s.per_game_folders) dir += "/" + name;
-    char when[32];
+    char day[16], hour[16];
     tm   local{};
     localtime_r(&at, &local);
-    std::strftime(when, sizeof(when), " %Y-%m-%d %H-%M-%S", &local);
-    std::string stem = dir + "/" + name + when;
-    if (!monitor.empty()) stem += " " + CleanFileName(monitor);
+    std::strftime(day, sizeof(day), "%Y-%m-%d", &local);
+    std::strftime(hour, sizeof(hour), "%H-%M-%S", &local);
+    std::string file = s.filename.empty() ? "{game} {date} {time}{monitor_suffix}" : s.filename;
+    if (file.size() > 4 && file.compare(file.size() - 4, 4, ".mp4") == 0) file.resize(file.size() - 4);
+    if (!monitor.empty() && file.find("{monitor_suffix}") == std::string::npos) file += "{monitor_suffix}";
+    const std::string suffix_text = monitor.empty() ? "" : " - " + CleanFileName(monitor);
+    for (const auto& [mark, value] : {std::pair<const char*, const std::string>{"{game}", name}, {"{date}", day}, {"{time}", hour}, {"{monitor_suffix}", suffix_text}})
+        for (size_t p; (p = file.find(mark)) != std::string::npos;) file.replace(p, std::strlen(mark), value);
+    file = CleanFileName(file);
+    if (file.empty()) file = name;
+    std::string stem = dir + "/" + file;
     if (const std::string t = CleanFileName(title); !t.empty()) stem += " - " + t;
 
     // Taken by creating it, so two clips at once never choose the same name.
@@ -422,7 +433,7 @@ std::string Engine::NewPath(const Settings& s, const std::string& game, const st
     for (int i = 0; i < 1000; ++i) {
         char suffix[8] = "";
         if (i) std::snprintf(suffix, sizeof(suffix), "_%03d", i);
-        const std::string path = stem + suffix + ".mp4";
+        const std::string path = stem + suffix + extension;
         const int         fd   = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
         if (fd >= 0) {
             ::close(fd);
@@ -530,9 +541,11 @@ void Engine::SaveClip(uint64_t id, std::shared_ptr<Session> session, int64_t fro
         m.owner = kOmbraMarkerOwner;
         m.qpc   = until;
         markers_.Add(m, kOmbraMarkerKey, OldestKept());
-        char length[32];
-        std::snprintf(length, sizeof(length), "%.0f s", seconds);
-        Toast("Clip saved", std::string(length) + " · " + fs::path(paths.arr.front().str).filename().string());
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            last_saved_ = paths.arr.front().str;
+        }
+        Toast("save_ok", seconds, game, static_cast<int>(paths.arr.size()));
         JsonValue f = JsonValue::MakeObject();
         f.Set("app", Str(app));
         f.Set("clip", Num(static_cast<double>(id)));
@@ -540,8 +553,8 @@ void Engine::SaveClip(uint64_t id, std::shared_ptr<Session> session, int64_t fro
         f.Set("paths", std::move(paths));
         events_("clip_saved", std::move(f));
     }
-    if (failed) Toast("Clip not saved", "The file couldn't be written. Is the disk full?", true);
-    else if (seconds == 0) Toast("Nothing to save yet", "Ombra has only just started recording.");
+    if (failed) Toast("save_failed");
+    else if (seconds == 0) Toast("save_nothing_new");
 }
 
 Engine::FileResult Engine::WriteClip(Session& session, Pipeline& pipeline, int64_t from, int64_t until, const std::string& title,
@@ -566,7 +579,8 @@ Engine::FileResult Engine::WriteClip(Session& session, Pipeline& pipeline, int64
 
     const int64_t first = pin.front().qpc, end = pin.back().qpc + kSecond / fps;
     std::vector<MuxAudioTrack> tracks;
-    for (const auto& source : session.audio->Tracks()) {
+    const auto audio = session.Audio();
+    for (const auto& source : audio->Tracks()) {
         const int64_t late = QpcNow() + kSecond;
         while (source->Through() < end && QpcNow() < late) SleepUntil(QpcNow() + kSecond / 100);
         RingPin       sound = source->Frames().Pin(first - kAudioLead, end);
@@ -584,7 +598,12 @@ Engine::FileResult Engine::WriteClip(Session& session, Pipeline& pipeline, int64
     }
     const MuxMarkers markers = MarkersForFile(markers_.ForFile(first, end, {}), clock);
 
-    const std::string path = NewPath(session.settings, game, session.pipelines.size() > 1 ? pipeline.Monitor() : "", title, pressed);
+    Settings naming;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        naming = settings_;
+    }
+    const std::string path = NewPath(naming, game, session.pipelines.size() > 1 ? pipeline.Monitor() : "", title, pressed);
     result.reason = "failed";
     if (path.empty()) return result;
     const int64_t began = QpcNow();
@@ -607,6 +626,41 @@ Engine::FileResult Engine::WriteClip(Session& session, Pipeline& pipeline, int64
     return result;
 }
 
+JsonValue Engine::Screenshot() {
+    std::shared_ptr<Session> session;
+    Settings                 s;
+    std::string              game;
+    Window                   window;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        session = session_;
+        s       = settings_;
+        game    = game_;
+        window  = target_;
+    }
+    std::vector<std::pair<std::string, std::shared_ptr<const Frame>>> shots;
+    if (session)
+        for (const auto& p : session->pipelines)
+            if (auto frame = p->Newest()) shots.emplace_back(p->Monitor(), std::move(frame));
+    if (shots.empty()) {
+        const std::vector<lin::Monitor> all = ListMonitors();
+        const lin::Monitor*             main = MainMonitor(all);
+        auto frame = window.id ? TakeOne(MakeWaylandWindowSource(window.app, window.title, s.cursor)) : main ? TakeOne(MakeWaylandSource(main->name, s.cursor)) : nullptr;
+        if (frame) shots.emplace_back("main", std::move(frame));
+    }
+    JsonValue paths = JsonValue::MakeArray();
+    for (const auto& [monitor, frame] : shots) {
+        const std::string path = NewPath(s, game, shots.size() > 1 ? monitor : "", "", std::time(nullptr), ".png");
+        if (!path.empty() && WritePng(*frame, path, 0)) paths.arr.push_back(Str(path));
+        else if (!path.empty()) ::unlink(path.c_str());
+    }
+    const bool saved = !paths.arr.empty();
+    Toast(saved ? "shot_saved" : "shot_failed");
+    JsonValue v = saved ? Ok() : Error("failed", "no picture came from the screen");
+    v.Set("paths", std::move(paths));
+    return v;
+}
+
 // ---- recordings -----------------------------------------------------------------------------------
 
 JsonValue Engine::RecordStart(const JsonValue& req, const std::string& app) {
@@ -617,6 +671,7 @@ JsonValue Engine::RecordStart(const JsonValue& req, const std::string& app) {
         std::lock_guard<std::mutex> one(session_mutex_);
         const int64_t               now = QpcNow();
         Settings                    settings;
+        Window                      window;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (recording_) {
@@ -625,10 +680,11 @@ JsonValue Engine::RecordStart(const JsonValue& req, const std::string& app) {
                 return v;
             }
             settings   = settings_;
+            window     = target_;
             r->session = session_;
             r->game    = game_;
         }
-        if (!r->session) r->session = std::make_shared<Session>(settings);  // Instant Replay is off
+        if (!r->session) r->session = std::make_shared<Session>(settings, window);  // Instant Replay is off, or waits for a game
         r->id      = next_recording_++;
         r->app     = app;
         r->title   = ReadString(req, "title");
@@ -657,7 +713,7 @@ JsonValue Engine::RecordStart(const JsonValue& req, const std::string& app) {
     f.Set("app", Str(app));
     f.Set("recording", Num(static_cast<double>(r->id)));
     events_("recording_started", std::move(f));
-    Toast("Recording", "");
+    Toast("record_started");
     JsonValue v = Ok();
     v.Set("recording", Num(static_cast<double>(r->id)));
     return v;
@@ -710,10 +766,11 @@ JsonValue Engine::RecordStop(const JsonValue& req) {
     v.Set("paths", paths);
     v.Set("monitors", std::move(monitors));
     if (saved) {
-        char length[48];
-        const int s = static_cast<int>(seconds);
-        std::snprintf(length, sizeof(length), "%d:%02d", s / 60, s % 60);
-        Toast("Recording saved", std::string(length) + " · " + fs::path(paths.arr.front().str).filename().string());
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            last_saved_ = paths.arr.front().str;
+        }
+        if (end == "stopped") Toast("record_saved", seconds, r->game, static_cast<int>(paths.arr.size()));
     }
     JsonValue f = JsonValue::MakeObject();
     f.Set("app", Str(r->app));
@@ -745,8 +802,8 @@ void Engine::Record(Recording& r, Pipeline& pipeline, FileResult& result) {
     while (RecordPart(r, pipeline, from, from, result)) {}
     if (result.paths.empty()) result.end = result.end == "stopped" ? "no_footage" : result.end;
     else result.reason = "saved";
-    if (result.end == "disk_low") Toast("Recording stopped", "The disk is nearly full.", true);
-    if (result.end == "write_failed") Toast("Recording stopped", "The file couldn't be written.", true);
+    if (result.end == "disk_low") Toast("record_disk_low");
+    if (result.end == "write_failed") Toast("record_write_failed");
 }
 
 // False when the recording is over; else `next` is where the next part starts.
@@ -768,7 +825,8 @@ bool Engine::RecordPart(Recording& r, Pipeline& pipeline, int64_t from, int64_t&
     };
     std::vector<Sound>         sounds;
     std::vector<MuxAudioTrack> formats;
-    for (const auto& source : r.session->audio->Tracks()) {
+    const auto audio = r.session->Audio();
+    for (const auto& source : audio->Tracks()) {
         const int64_t late = QpcNow() + kSecond;
         while (source->Through() <= first && QpcNow() < late) SleepUntil(QpcNow() + kSecond / 100);
         Sound         s{source->Frames().Pin(first - kAudioLead, r.until), {}, source.get()};
@@ -905,7 +963,7 @@ void Engine::Recover() {
             recovered_.arr.push_back(f);
         }
         events_("recording_recovered", std::move(f));
-        Toast("Recording recovered", fs::path(path).filename().string());
+        Toast("record_recovered");
     }
 }
 

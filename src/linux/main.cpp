@@ -51,6 +51,8 @@ const char kUsage[] =
     "        Stop the recording and print each file's path.\n"
     "  record toggle [--before S] [--title T]\n"
     "        Start, or stop the one that runs: for a single key.\n"
+    "  screenshot\n"
+    "        Save each recorded screen as a PNG and print the files' paths.\n"
     "  status\n"
     "        Whether Instant Replay is on and recording, the game, the buffer length.\n"
     "  replay on|off|toggle\n"
@@ -346,6 +348,17 @@ int RunReplay(int argc, char** argv) {
     return Ask(a, std::move(req), kAnswerMs, answer);
 }
 
+int RunScreenshot(int argc, char** argv) {
+    const Args a = Parse(argc, argv, {}, {});
+    if (!a.problem.empty()) return Usage(a.problem);
+    if (!a.positional.empty()) return Usage("screenshot takes no arguments");
+    std::optional<JsonValue> answer;
+    const int                code = Ask(a, Request("screenshot"), kAnswerMs, answer);
+    if (answer)
+        for (const JsonValue& path : List(*answer, "paths")) std::printf("%s\n", path.str.c_str());
+    return code;
+}
+
 int RunMonitors(int argc, char** argv) {
     const Args a = Parse(argc, argv, {}, {});
     if (!a.problem.empty()) return Usage(a.problem);
@@ -478,7 +491,9 @@ int RunEngine() {
     Log::Info("Ombra for Linux %s", OMBRA_LINUX_VERSION);
     {
         Engine engine(LoadSettings(), [&](const std::string& event, JsonValue fields) { server->Broadcast(event, std::move(fields)); });
-        server->Serve([&](const std::string& type, const JsonValue& req, const std::string& app) { return engine.Handle(type, req, app); },
+        server->Serve([&](const std::string& type, const JsonValue& req, const std::string& app, bool overlay) {
+                          return overlay ? engine.HandleOverlay(type, req) : engine.Handle(type, req, app);
+                      },
                       [&] {
                           const uint64_t one = 1;
                           [[maybe_unused]] const ssize_t n = ::write(exit_fd, &one, sizeof(one));
@@ -518,6 +533,16 @@ int Main(int argc, char** argv) {
     if (command == "status") return RunStatus(argc, argv);
     if (command == "replay") return RunReplay(argc, argv);
     if (command == "watch") return RunWatch(argc, argv);
+    if (command == "export") {
+        // The overlay's trims. ombra-ui has the decoder and the trash; its descriptors go along.
+        const std::string ui = SiblingProgram("ombra-ui");
+        std::string       word = "--export";
+        argv[1] = word.data();
+        if (!ui.empty()) ::execv(ui.c_str(), argv);
+        std::printf("error ombra-ui is missing\n");
+        return kExitError;
+    }
+    if (command == "screenshot") return RunScreenshot(argc, argv);
     if (command == "monitors") return RunMonitors(argc, argv);
     if (command == "start") return RunStart(argc);
     if (command == "stop") return RunStop(argc);

@@ -9,6 +9,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/un.h>
@@ -42,6 +45,8 @@ bool ReadAll(int fd, void* out, size_t size) {
     return true;
 }
 
+}  // namespace
+
 std::string AskHyprland(const std::string& request) {
     const char* run = std::getenv("XDG_RUNTIME_DIR");
     const char* id  = std::getenv("HYPRLAND_INSTANCE_SIGNATURE");
@@ -56,6 +61,8 @@ std::string AskHyprland(const std::string& request) {
     ::close(fd);
     return out;
 }
+
+namespace {
 
 std::string AskSway() {
     const char* path = std::getenv("SWAYSOCK");
@@ -106,19 +113,35 @@ std::string GameName(const std::string& app, const std::string& title, bool full
     return app.empty() ? title : app;
 }
 
-std::string FocusedInTree(const JsonValue& node) {
-    const JsonValue* focused = node.Find("focused");
-    if (focused && focused->b && Num(node, "pid") > 0) {
-        std::string      app = Str(node, "app_id");
+void InTree(const JsonValue& node, std::vector<Window>& out) {
+    if (Num(node, "pid") > 0) {
+        Window w;
+        w.id    = static_cast<uint64_t>(Num(node, "id"));
+        w.app   = Str(node, "app_id");
         const JsonValue* x11 = node.Find("window_properties");
-        if (app.empty() && x11) app = Str(*x11, "class");
-        return GameName(app, Str(node, "name"), Num(node, "fullscreen_mode") > 0);
+        if (w.app.empty() && x11) w.app = Str(*x11, "class");
+        w.title = Str(node, "name");
+        w.pid   = static_cast<int>(Num(node, "pid"));
+        if (const JsonValue* r = node.Find("rect")) {
+            w.x = static_cast<int>(Num(*r, "x"));
+            w.y = static_cast<int>(Num(*r, "y"));
+            w.width = static_cast<int>(Num(*r, "width"));
+            w.height = static_cast<int>(Num(*r, "height"));
+        }
+        const JsonValue* focused = node.Find("focused");
+        w.focused    = focused && focused->b;
+        w.fullscreen = Num(node, "fullscreen_mode") > 0;
+        out.push_back(std::move(w));
     }
     for (const char* list : {"nodes", "floating_nodes"})
         if (const JsonValue* children = node.Find(list))
-            for (const JsonValue& child : children->arr)
-                if (std::string found = FocusedInTree(child); !found.empty()) return found;
-    return {};
+            for (const JsonValue& child : children->arr) InTree(child, out);
+}
+
+// 1 is only maximized. A number, a bool in old versions.
+bool Fullscreen(const JsonValue& w) {
+    const JsonValue* f = w.Find("fullscreen");
+    return f && (f->type == JsonValue::Type::Bool ? f->b : f->num >= 2);
 }
 
 }  // namespace
@@ -126,23 +149,68 @@ std::string FocusedInTree(const JsonValue& node) {
 std::string GameFromHyprland(const std::string& json) {
     try {
         const JsonValue w = ParseJson(json);
-        const JsonValue* f = w.Find("fullscreen");  // a number, a bool in old versions; 1 is only maximized
-        const bool fullscreen = f && (f->type == JsonValue::Type::Bool ? f->b : f->num >= 2);
-        return GameName(Str(w, "class"), Str(w, "title"), fullscreen);
+        return GameName(Str(w, "class"), Str(w, "title"), Fullscreen(w));
     } catch (const std::string&) {
         return {};
     }
 }
 
-std::string GameInFront() {
-    if (const std::string w = AskHyprland("j/activewindow"); !w.empty()) return GameFromHyprland(w);
+std::string Window::GuessGame() const { return GameName(app, title, fullscreen); }
+
+std::string Window::Program() const {
+    if (pid <= 0) return {};
+    const std::string proc = "/proc/" + std::to_string(pid);
+    std::error_code   ec;
+    const std::string exe = std::filesystem::read_symlink(proc + "/exe", ec).string();
+    if (exe.find("wine") == std::string::npos) return exe;
+    std::ifstream in(proc + "/cmdline", std::ios::binary);
+    std::string   first;
+    std::getline(in, first, '\0');
+    std::replace(first.begin(), first.end(), '\\', '/');
+    // Wine's Z: is the root; a path of another drive is found from the folder the game runs in.
+    if (first.size() > 2 && (first[0] == 'Z' || first[0] == 'z') && first[1] == ':') return first.substr(2);
+    if (!first.empty() && first[0] == '/' && first.find("wine") == std::string::npos) return first;
+    const std::string folder = std::filesystem::read_symlink(proc + "/cwd", ec).string();
+    const std::string name = first.substr(first.rfind('/') + 1);
+    return folder.empty() ? exe : folder + "/" + (name.empty() ? app : name);
+}
+
+std::vector<Window> WindowsFromHyprland(const std::string& clients, const std::string& monitors) {
+    std::vector<Window> out;
+    try {
+        std::map<int, std::string> names;
+        for (const JsonValue& m : ParseJson(monitors).arr) names[static_cast<int>(Num(m, "id"))] = Str(m, "name");
+        for (const JsonValue& c : ParseJson(clients).arr) {
+            const JsonValue* mapped = c.Find("mapped");
+            if (mapped && !mapped->b) continue;
+            Window w;
+            w.id    = std::strtoull(Str(c, "address").c_str(), nullptr, 16);
+            w.app   = Str(c, "class");
+            w.title = Str(c, "title");
+            w.pid   = static_cast<int>(Num(c, "pid"));
+            const JsonValue *at = c.Find("at"), *size = c.Find("size");
+            if (at && at->arr.size() == 2) w.x = static_cast<int>(at->arr[0].num), w.y = static_cast<int>(at->arr[1].num);
+            if (size && size->arr.size() == 2) w.width = static_cast<int>(size->arr[0].num), w.height = static_cast<int>(size->arr[1].num);
+            w.monitor    = names[static_cast<int>(Num(c, "monitor"))];
+            w.fullscreen = Fullscreen(c);
+            w.focused    = c.Find("focusHistoryID") && Num(c, "focusHistoryID") == 0;
+            out.push_back(std::move(w));
+        }
+    } catch (const std::string&) {
+    }
+    return out;
+}
+
+std::vector<Window> ListWindows() {
+    if (const std::string clients = AskHyprland("j/clients"); !clients.empty()) return WindowsFromHyprland(clients, AskHyprland("j/monitors"));
+    std::vector<Window> out;
     if (const std::string tree = AskSway(); !tree.empty()) {
         try {
-            return FocusedInTree(ParseJson(tree));
+            InTree(ParseJson(tree), out);
         } catch (const std::string&) {
         }
     }
-    return {};
+    return out;
 }
 
 void Notify(const std::string& title, const std::string& body, bool problem) {

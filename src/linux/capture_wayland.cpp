@@ -5,6 +5,7 @@
 #include "linux/platform.h"
 #include "ombra/log.h"
 
+#include "ext-foreign-toplevel-list-v1-client-protocol.h"
 #include "ext-image-capture-source-v1-client-protocol.h"
 #include "ext-image-copy-capture-v1-client-protocol.h"
 #include <wayland-client.h>
@@ -29,6 +30,12 @@ struct Output {
     Monitor    info;
 };
 
+struct Toplevel {
+    ext_foreign_toplevel_handle_v1* handle = nullptr;
+    std::string                     app, title;
+    bool                            closed = false;
+};
+
 // One connection to the compositor and the globals capture needs.
 struct Connection {
     wl_display*  display = nullptr;
@@ -38,9 +45,15 @@ struct Connection {
     ext_image_copy_capture_manager_v1*          copies = nullptr;
     std::vector<std::unique_ptr<Output>>        outputs;
     bool                                        output_gone = false;
+    ext_foreign_toplevel_image_capture_source_manager_v1* window_sources = nullptr;
+    ext_foreign_toplevel_list_v1*                         window_list = nullptr;
+    std::vector<std::unique_ptr<Toplevel>>                windows;
     wl_output*                                  watched = nullptr;
 
     ~Connection() {
+        for (auto& w : windows) ext_foreign_toplevel_handle_v1_destroy(w->handle);
+        if (window_list) ext_foreign_toplevel_list_v1_destroy(window_list);
+        if (window_sources) ext_foreign_toplevel_image_capture_source_manager_v1_destroy(window_sources);
         if (copies) ext_image_copy_capture_manager_v1_destroy(copies);
         if (sources) ext_output_image_capture_source_manager_v1_destroy(sources);
         for (auto& o : outputs) wl_output_destroy(o->output);
@@ -67,6 +80,31 @@ struct Connection {
         return wl_display_roundtrip(display) >= 0 && wl_display_roundtrip(display) >= 0;
     }
 
+    // The windows, for a source of one: asked for only then, as each comes with events of its own.
+    void ListWindows() {
+        if (!list_id || !window_sources) return;
+        window_list = static_cast<ext_foreign_toplevel_list_v1*>(wl_registry_bind(registry, list_id, &ext_foreign_toplevel_list_v1_interface, 1));
+        static const ext_foreign_toplevel_list_v1_listener listener = {
+            [](void* self, ext_foreign_toplevel_list_v1*, ext_foreign_toplevel_handle_v1* handle) {
+                auto* c = static_cast<Connection*>(self);
+                auto  w = std::make_unique<Toplevel>();
+                w->handle = handle;
+                static const ext_foreign_toplevel_handle_v1_listener events = {
+                    [](void* w, auto*) { static_cast<Toplevel*>(w)->closed = true; },
+                    [](void*, auto*) {},
+                    [](void* w, auto*, const char* title) { static_cast<Toplevel*>(w)->title = title; },
+                    [](void* w, auto*, const char* app) { static_cast<Toplevel*>(w)->app = app; },
+                    [](void*, auto*, const char*) {}};
+                ext_foreign_toplevel_handle_v1_add_listener(handle, &events, w.get());
+                c->windows.push_back(std::move(w));
+            },
+            [](void*, ext_foreign_toplevel_list_v1*) {}};
+        ext_foreign_toplevel_list_v1_add_listener(window_list, &listener, this);
+        wl_display_roundtrip(display);
+        wl_display_roundtrip(display);
+    }
+    uint32_t list_id = 0;
+
     void OnGlobal(wl_registry* r, uint32_t id, const char* interface, uint32_t version) {
         const std::string name = interface;
         if (name == wl_shm_interface.name) {
@@ -77,12 +115,18 @@ struct Connection {
         } else if (name == ext_image_copy_capture_manager_v1_interface.name) {
             copies = static_cast<ext_image_copy_capture_manager_v1*>(
                 wl_registry_bind(r, id, &ext_image_copy_capture_manager_v1_interface, 1));
+        } else if (name == ext_foreign_toplevel_image_capture_source_manager_v1_interface.name) {
+            window_sources = static_cast<ext_foreign_toplevel_image_capture_source_manager_v1*>(
+                wl_registry_bind(r, id, &ext_foreign_toplevel_image_capture_source_manager_v1_interface, 1));
+        } else if (name == ext_foreign_toplevel_list_v1_interface.name) {
+            list_id = id;
         } else if (name == wl_output_interface.name && version >= 4) {
             auto o = std::make_unique<Output>();
             o->id     = id;
             o->output = static_cast<wl_output*>(wl_registry_bind(r, id, &wl_output_interface, 4));
             static const wl_output_listener listener = {
-                [](void* self, wl_output*, int32_t x, int32_t y, int32_t, int32_t, int32_t, const char*, const char*, int32_t) {
+                [](void* self, wl_output*, int32_t x, int32_t y, int32_t, int32_t, int32_t, const char*, const char* model, int32_t) {
+                    static_cast<Output*>(self)->info.model = model ? model : "";
                     static_cast<Output*>(self)->info.x = x;
                     static_cast<Output*>(self)->info.y = y;
                 },
@@ -130,6 +174,8 @@ struct Buffer {
 class WaylandSource final : public FrameSource {
 public:
     WaylandSource(std::string monitor, bool cursor) : monitor_(std::move(monitor)), cursor_(cursor) {}
+    WaylandSource(std::string app, std::string title, bool cursor)
+        : monitor_(app), cursor_(cursor), window_(true), app_(std::move(app)), title_(std::move(title)) {}
     ~WaylandSource() override { Stop(); }
 
     bool Start(std::string* error) override {
@@ -139,11 +185,21 @@ public:
         };
         if (!c_.Open()) return fail("no Wayland session");
         if (!c_.shm || !c_.sources || !c_.copies) return fail("this desktop doesn't offer ext-image-copy-capture");
-        for (auto& o : c_.outputs)
-            if (o->info.name == monitor_) c_.watched = o->output;
-        if (!c_.watched) return fail("monitor " + monitor_ + " isn't connected");
-
-        source_  = ext_output_image_capture_source_manager_v1_create_source(c_.sources, c_.watched);
+        if (window_) {
+            c_.ListWindows();
+            // By its title too: a program may have several.
+            const Toplevel* found = nullptr;
+            for (auto& w : c_.windows)
+                if (w->app == app_ && !w->closed && (!found || (w->title == title_ && found->title != title_))) found = w.get();
+            if (!c_.window_sources) return fail("this desktop doesn't offer a window's picture alone");
+            if (!found) return fail("the window of " + app_ + " isn't open");
+            source_ = ext_foreign_toplevel_image_capture_source_manager_v1_create_source(c_.window_sources, found->handle);
+        } else {
+            for (auto& o : c_.outputs)
+                if (o->info.name == monitor_) c_.watched = o->output;
+            if (!c_.watched) return fail("monitor " + monitor_ + " isn't connected");
+            source_ = ext_output_image_capture_source_manager_v1_create_source(c_.sources, c_.watched);
+        }
         session_ = ext_image_copy_capture_manager_v1_create_session(
             c_.copies, source_, cursor_ ? EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS : 0);
         static const ext_image_copy_capture_session_v1_listener listener = {
@@ -321,8 +377,10 @@ private:
         }
     }
 
-    const std::string monitor_;
+    const std::string monitor_;  // a window's: its program
     const bool        cursor_;
+    const bool        window_ = false;
+    const std::string app_, title_;
     Connection        c_;
     ext_image_capture_source_v1*       source_ = nullptr;
     ext_image_copy_capture_session_v1* session_ = nullptr;
@@ -371,6 +429,10 @@ bool WaylandCaptureSupported() {
 
 std::unique_ptr<FrameSource> MakeWaylandSource(const std::string& monitor, bool cursor) {
     return std::make_unique<WaylandSource>(monitor, cursor);
+}
+
+std::unique_ptr<FrameSource> MakeWaylandWindowSource(const std::string& app, const std::string& title, bool cursor) {
+    return std::make_unique<WaylandSource>(app, title, cursor);
 }
 
 }  // namespace ombra::lin

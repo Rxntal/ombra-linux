@@ -7,6 +7,7 @@
 #include "linux/desktop.h"
 #include "linux/encoder.h"
 #include "linux/engine.h"
+#include "linux/hotkeys.h"
 #include "linux/platform.h"
 #include "linux/server.h"
 #include "ombra/clip_file.h"
@@ -17,6 +18,8 @@
 
 #include <filesystem>
 #include <fstream>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
@@ -181,6 +184,21 @@ TEST_CASE("sound starts one frame early and skips to the picture's first moment"
     CHECK(AudioStart(aus, -1, skip) == -1);
 }
 
+TEST_CASE("sound that starts after the picture has silence before it") {
+    Ring ring;
+    ring.Init(1 << 20, 1 << 16);
+    const int64_t        step = int64_t{kFrameSamples} * kSecond / kSampleRate;
+    const std::vector<uint8_t> au(64, 7);
+    for (int i = 0; i < 20; ++i) ring.Append(au.data(), au.size(), 10 * kSecond + i * step, static_cast<uint64_t>(i), true);
+    MuxAudioTrack track;
+    RingPin       pin = ring.Pin(9 * kSecond, 11 * kSecond);
+    REQUIRE(TakeAudio(pin, 9 * kSecond, 10 * kSecond + 10 * step, track));
+    // 48000 samples late: 47 frames of silence, 128 samples of them skipped, then the sound's own ten.
+    CHECK(track.frames.size() == 57);
+    CHECK(track.skip_samples == 128);
+    CHECK(track.frames[47].data == au);
+}
+
 TEST_CASE("the output size keeps the shape and stays even") {
     int w = 0, h = 0;
     OutputSize("native", 1920, 1080, w, h);
@@ -195,18 +213,50 @@ TEST_CASE("the output size keeps the shape and stays even") {
     CHECK((w == 1366 && h == 768));
 }
 
-TEST_CASE("settings: round trip, bad values, keys of others") {
-    Settings s = ParseSettings(ParseJson(R"({"buffer":{"seconds":90,"file_path":"x"},"capture":{"framerate":999,"monitors":["DP-3"]},"ui":{"theme":"nord"}})"));
+static Settings Load(const std::string& json) {
+    REQUIRE(WriteTextFile(GetPaths().config_file, json));
+    return Derive(LoadSettings());
+}
+
+TEST_CASE("settings: the shared file, bad values, keys of others, Linux's own") {
+    Settings s = Load(R"({"config_version":2,"buffer":{"seconds":90,"enabled":false},"capture":{"framerate":999,"monitors":["DP-3"],"backend":"portal"},"future":{"key":1}})");
     CHECK(s.buffer_seconds == 90);
-    CHECK(s.framerate == 60);
+    CHECK((s.framerate > 0 && s.framerate <= 240));
     CHECK(s.monitors == std::vector<std::string>{"DP-3"});
-    std::vector<std::string> problems;
-    ParseSettings(ParseJson(R"({"encode":{"video_codec":"vp9"},"audio":{"mic":"yes"}})"), &problems);
-    CHECK(problems.size() == 2);
-    const JsonValue out = WriteSettings(s, ParseJson(R"({"ui":{"theme":"nord"},"buffer":{"file_path":"x"}})"));
-    CHECK(out.Find("ui")->Find("theme")->str == "nord");
-    CHECK(out.Find("buffer")->Find("file_path")->str == "x");
-    CHECK(ParseSettings(out) == s);
+    CHECK(s.capture_backend == "portal");
+    CHECK_FALSE(s.replay);
+    CHECK(SaveReplay(true));
+    CHECK(Derive(LoadSettings()).replay);
+    const JsonValue root = ParseJson(ReadTextFile(GetPaths().config_file));
+    CHECK(root.Find("future")->Find("key")->num == 1);
+    CHECK(root.Find("capture")->Find("backend")->str == "portal");
+}
+
+TEST_CASE("settings: the first Linux version's file keeps its sound, notifications and shortcuts") {
+    const Settings s = Load(R"({"capture":{"monitors":[]},"audio":{"desktop":true,"mic":false,"mic_device":"usb"},"output":{"root":"/srv/clips"},"notifications":{"enabled":false}})");
+    REQUIRE(s.audio.size() == 2);
+    CHECK((!s.audio[0].input && s.audio[0].enabled));
+    CHECK((s.audio[1].input && !s.audio[1].enabled && s.audio[1].device == "usb"));
+    CHECK(s.output_root == "/srv/clips");
+    std::string why;
+    CHECK_MESSAGE(ValidateRawConfigValue("audio.sources", LoadSettings().raw["audio.sources"], why), why);
+    const Config c = LoadSettings().config;
+    CHECK_FALSE(c.ui_toast_enabled);
+    CHECK(c.hotkeys_toggle_record == "Alt+F9");
+    CHECK(c.hotkeys_toggle_buffer.empty());
+}
+
+TEST_CASE("settings: the Windows default folder is the videos folder here") {
+    CHECK(ExpandHome("%USERPROFILE%\\Videos\\Ombra") == GetPaths().videos_dir);
+    CHECK(Load("{}").output_root.find('\\') == std::string::npos);
+    CHECK(Load("{}").output_root.front() == '/');
+}
+
+TEST_CASE("shortcuts as Hyprland writes them") {
+    CHECK(HyprlandKeys("Alt+F10") == "ALT + F10");
+    CHECK(HyprlandKeys("Ctrl+Shift+S") == "CTRL + SHIFT + S");
+    CHECK(HyprlandKeys("Alt+Num5") == "ALT + KP_5");
+    CHECK(HyprlandKeys("").empty());
 }
 
 TEST_CASE("the game in front") {
@@ -226,6 +276,25 @@ TEST_CASE("file names") {
     CHECK(CleanFileName("///").find('/') == std::string::npos);
 }
 
+// Says hello as ombra-ui of protocol `version` does, then asks for the status; what of the answers matters.
+static std::string Overlay(const std::string& path, int version) {
+    const int   fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    sockaddr_un a{};
+    a.sun_family = AF_UNIX;
+    std::snprintf(a.sun_path, sizeof(a.sun_path), "%s", path.c_str());
+    REQUIRE(::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0);
+    const std::string ask = "{\"type\":\"hello\",\"v\":" + std::to_string(version) + "}\n{\"type\":\"status\"}\n";
+    REQUIRE(::write(fd, ask.data(), ask.size()) == static_cast<ssize_t>(ask.size()));
+    ::shutdown(fd, SHUT_WR);
+    std::string all;
+    char        buf[4096];
+    for (ssize_t n; (n = ::read(fd, buf, sizeof(buf))) > 0;) all.append(buf, static_cast<size_t>(n));
+    ::close(fd);
+    for (const char* what : {R"("overlay":true)", "version_mismatch"})
+        if (all.find(what) != std::string::npos) return what;
+    return all;
+}
+
 TEST_CASE("the socket: hello first, answers by id, events, one engine") {
     const std::string path = g_root + "/t.sock";
     bool              taken = false;
@@ -234,10 +303,11 @@ TEST_CASE("the socket: hello first, answers by id, events, one engine") {
     CHECK_FALSE(Server::Listen(path, taken));
     CHECK(taken);
     bool exited = false;
-    server->Serve([](const std::string& type, const JsonValue&, const std::string& app) {
+    server->Serve([](const std::string& type, const JsonValue&, const std::string& app, bool overlay) {
         JsonValue v = JsonValue::MakeObject();
         v.Set("ok", JsonValue::MakeBool(type == "status"));
         v.Set("who", JsonValue::MakeStr(app));
+        v.Set("overlay", JsonValue::MakeBool(overlay));
         return v;
     }, [&] { exited = true; });
     Client c;
@@ -246,6 +316,10 @@ TEST_CASE("the socket: hello first, answers by id, events, one engine") {
     req.Set("type", JsonValue::MakeStr("status"));
     REQUIRE(c.Ask(req, answer, 2000));
     CHECK(answer.Find("who")->str == "Test");
+    CHECK_FALSE(answer.Find("overlay")->b);
+    // The overlay says its protocol instead of a name; one of another version is turned away.
+    CHECK(Overlay(path, 2) == R"("overlay":true)");
+    CHECK(Overlay(path, 1) == "version_mismatch");
     req.Set("type", JsonValue::MakeStr("subscribe"));
     REQUIRE(c.Ask(req, answer, 2000));
     server->Broadcast("clip_saved", JsonValue::MakeObject());

@@ -13,6 +13,15 @@
 
 namespace ombra::lin {
 
+// A graphics card that can record.
+struct Gpu {
+    std::string vendor;   // nvidia | amd | intel
+    std::string backend;  // nvenc | vaapi
+    std::string name;     // "GeForce RTX 4070"
+    bool        hevc = false, av1 = false, drives_display = false;
+};
+std::vector<Gpu> ListGpus();  // opens each encoder once: a second or so
+
 class Encoder {
 public:
     // `tick` is the frame's place on the constant-rate timeline, as given to Encode.
@@ -34,6 +43,7 @@ public:
     std::string Name() const;  // "av1_nvenc"
 
 private:
+    friend std::vector<Gpu> ListGpus();
     Encoder();
     struct Impl;
     std::unique_ptr<Impl> impl_;
