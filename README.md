@@ -5,14 +5,15 @@
 <h1 align="center">Ombra</h1>
 
 <p align="center">
-  <b>Lightweight instant replay and recording for Windows.</b>
+  <b>Lightweight instant replay and recording for Windows, with an early Linux version.</b>
 </p>
 
 <p align="center">
-  <a href="../../releases/latest/download/Ombra-Setup.exe"><img src="docs/img/download-windows.svg" alt="Download for Windows" height="44"></a>
+  <a href="https://github.com/Zyrecx/ombra/releases/latest/download/Ombra-Setup.exe"><img src="docs/img/download-windows.svg" alt="Download for Windows" height="44"></a>
+  <a href="https://github.com/Rxntal/ombra-linux/releases/download/linux-v0.4.0/Ombra-Linux-x86_64.tar.gz"><img src="docs/img/download-linux.svg" alt="Download for Linux" height="44"></a>
 </p>
 <p align="center">
-  <a href="https://zyrecx.github.io/ombra/">Website</a> &nbsp;·&nbsp; <a href="../../releases/latest">Release notes</a> &nbsp;·&nbsp; <a href="#install">Other downloads</a>
+  <a href="https://zyrecx.github.io/ombra/">Website</a> &nbsp;·&nbsp; <a href="https://github.com/Zyrecx/ombra/releases/latest">Release notes</a> &nbsp;·&nbsp; <a href="#install">Other downloads</a>
 </p>
 
 https://github.com/user-attachments/assets/8e14c6ab-7047-4224-b035-7f010acbc301
@@ -157,7 +158,7 @@ codes.
 
 ## Install
 
-The [installer](../../releases/latest/download/Ombra-Setup.exe) is the recommended way: it lets you
+The [installer](https://github.com/Zyrecx/ombra/releases/latest/download/Ombra-Setup.exe) is the recommended way: it lets you
 choose the folder and shortcuts, and keeps Ombra up to date.
 
 Or from PowerShell, without the wizard (installs to `%LOCALAPPDATA%\Programs\Ombra`):
@@ -170,7 +171,7 @@ irm https://zyrecx.github.io/ombra/install.ps1 | iex
 <summary><b>Other ways to install</b></summary>
 
 <table>
-<tr><td><b>Portable</b></td><td><a href="../../releases/latest"><code>Ombra-Portable.zip</code></a>: unzip anywhere and run <code>ombra.exe</code></td></tr>
+<tr><td><b>Portable</b></td><td><a href="https://github.com/Zyrecx/ombra/releases/latest"><code>Ombra-Portable.zip</code></a>: unzip anywhere and run <code>ombra.exe</code></td></tr>
 <tr><td><b>winget</b></td><td><code>winget install Zyrecx.Ombra</code> (in review)</td></tr>
 <tr><td><b>Scoop</b></td><td><code>scoop bucket add zyrecx https://github.com/Zyrecx/scoop-bucket</code><br><code>scoop install zyrecx/ombra</code></td></tr>
 </table>
@@ -237,6 +238,18 @@ exports for Discord · crop · GIF
 
 An early Linux version, with its own engine and window around the same buffer and MP4 code, is in
 [src/linux](src/linux/README.md). It has no add-ons or in-game overlay yet.
+
+[Download it](https://github.com/Rxntal/ombra-linux/releases/download/linux-v0.4.0/Ombra-Linux-x86_64.tar.gz) for Arch, CachyOS and other Arch-based
+systems, then:
+
+```sh
+sudo pacman -S --needed ffmpeg libpipewire wayland libadwaita
+tar -xzf Ombra-Linux-x86_64.tar.gz
+./Ombra-Linux-x86_64/install.sh
+```
+
+It installs for your user only; `install.sh --remove` takes it out again. On other distributions,
+[build it from source](src/linux/README.md#build). So far it's tested on Hyprland with an NVIDIA GPU.
 
 ## Contributing
 
